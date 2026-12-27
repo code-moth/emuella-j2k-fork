@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 import tarfile
 from pathlib import Path, PurePosixPath
@@ -13,6 +12,7 @@ import tomllib
 
 sys.dont_write_bytecode = True
 
+import release_bundle as release  # noqa: E402
 from public_tree_policy import content_policy_errors  # noqa: E402
 from package_legal_policy import (  # noqa: E402
     PACKAGE_POLICY,
@@ -22,7 +22,6 @@ from package_legal_policy import (  # noqa: E402
 )
 
 ROOT = Path(__file__).resolve().parent.parent
-PACKAGE_DIRECTORY = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "package"
 
 
 def workspace_package_names() -> set[str]:
@@ -77,11 +76,14 @@ def check_archive(
     package_name: str,
     version: str,
     package_policy: PackageLegalPolicy,
+    commit: str,
+    tracked: set[str],
+    directory: Path,
 ) -> list[str]:
     errors: list[str] = []
-    archive_path = PACKAGE_DIRECTORY / f"{package_name}-{version}.crate"
+    archive_path = directory / f"{package_name}-{version}.crate"
     if not archive_path.is_file():
-        return [f"missing package archive: {archive_path.relative_to(ROOT)}"]
+        return [f"missing package archive: {archive_path}"]
 
     prefix = PurePosixPath(f"{package_name}-{version}")
     with tarfile.open(archive_path, mode="r:gz") as archive:
@@ -89,10 +91,23 @@ def check_archive(
         names = [member.name for member in members]
         if len(names) != len(set(names)):
             errors.append(f"{archive_path.name}: archive contains duplicate members")
+        directory_name = f"crates/{package_name}"
+        source_prefix = directory_name + "/"
+        expected = {path.removeprefix(source_prefix) for path in tracked
+                    if path.startswith(source_prefix) and "/fuzz/" not in path}
+        manifest = tomllib.loads((ROOT / directory_name / "Cargo.toml").read_text("utf-8"))
+        inherited = manifest["package"].get("readme") == {"workspace": True}
+        if inherited:
+            expected.add("README.md")
+        expected.update({"Cargo.lock", "Cargo.toml.orig", ".cargo_vcs_info.json"})
+        actual = {name.removeprefix(f"{prefix}/") for name in names}
+        if expected != actual:
+            errors.append(f"{archive_path.name}: unexpected or missing members {sorted(expected ^ actual)}")
         relative_members: set[PurePosixPath] = set()
         for member in members:
             member_path = PurePosixPath(member.name)
-            if member_path.is_absolute() or ".." in member_path.parts:
+            if (member_path.is_absolute() or ".." in member_path.parts
+                    or member_path.as_posix() != member.name or "\\" in member.name):
                 errors.append(f"{archive_path.name}: unsafe archive path {member.name}")
                 continue
             try:
@@ -106,7 +121,7 @@ def check_archive(
                 errors.append(
                     f"{archive_path.name}: archive contains a link: {member.name}"
                 )
-            elif not member.isfile() and not member.isdir():
+            elif not member.isfile():
                 errors.append(
                     f"{archive_path.name}: unsupported archive member: {member.name}"
                 )
@@ -117,10 +132,18 @@ def check_archive(
                         f"{archive_path.name}: cannot read archive member: {member.name}"
                     )
                 else:
+                    data = extracted.read()
                     errors.extend(
                         f"{archive_path.name}: {error}"
-                        for error in content_policy_errors(relative, extracted.read())
+                        for error in content_policy_errors(relative, data)
                     )
+                    if str(relative) not in {"Cargo.toml", "Cargo.lock", ".cargo_vcs_info.json"}:
+                        original = "Cargo.toml" if str(relative) == "Cargo.toml.orig" else relative
+                        source = f"crates/{package_name}/{original}"
+                        if inherited and original == PurePosixPath("README.md"):
+                            source = "README.md"  # workspace inheritance
+                        if source not in tracked or (ROOT / source).read_bytes() != data:
+                            errors.append(f"{archive_path.name}: unexpected or stale {relative}")
             relative_members.add(relative)
 
         root_legal_file_names = frozenset(
@@ -172,7 +195,12 @@ def check_archive(
                 f"{archive_path.name}: cannot read normalized Cargo.toml: {error}"
             )
         else:
-            packaged_license = normalized.get("package", {}).get("license")
+            package = normalized.get("package", {})
+            if package.get("name") != package_name or package.get("version") != version:
+                errors.append(f"{archive_path.name}: wrong package identity")
+            if package_name == "emuella-j2k-test-support" and package.get("publish") is not False:
+                errors.append(f"{archive_path.name}: test support is publishable")
+            packaged_license = package.get("license")
             if packaged_license != package_policy.license_expression:
                 errors.append(
                     f"{archive_path.name}: packaged licence {packaged_license!r} does not "
@@ -184,39 +212,26 @@ def check_archive(
             )
 
         vcs_member = prefix / ".cargo_vcs_info.json"
-        if (ROOT / ".git").exists():
-            if vcs_member not in {prefix / relative for relative in relative_members}:
-                errors.append(f"{archive_path.name}: missing .cargo_vcs_info.json")
-            else:
-                try:
-                    vcs = json.loads(archive_text(archive, vcs_member.as_posix()))
-                except (
-                    KeyError,
-                    UnicodeDecodeError,
-                    json.JSONDecodeError,
-                    ValueError,
-                ) as error:
-                    errors.append(f"{archive_path.name}: invalid VCS metadata: {error}")
-                else:
-                    git = vcs.get("git", {})
-                    # Cargo omits `dirty` for a clean worktree and writes it only
-                    # when packaging was allowed to proceed from a dirty tree.
-                    # Accept both the omitted field and an explicit false value.
-                    if git.get("dirty", False) is not False:
-                        errors.append(
-                            f"{archive_path.name}: package records a dirty worktree"
-                        )
-                    expected_sha = os.environ.get("GITHUB_SHA")
-                    if expected_sha and git.get("sha1") != expected_sha:
-                        errors.append(
-                            f"{archive_path.name}: packaged commit {git.get('sha1')!r} "
-                            f"does not match GITHUB_SHA"
-                        )
+        try:
+            vcs = json.loads(archive_text(archive, vcs_member.as_posix()))
+            git = vcs["git"]
+            if (git["sha1"] != commit or git.get("dirty", False) is not False
+                    or vcs["path_in_vcs"] != f"crates/{package_name}"):
+                errors.append(f"{archive_path.name}: stale, dirty or misplaced source, expected {commit}")
+        except (KeyError, TypeError, ValueError) as error:
+            errors.append(f"{archive_path.name}: invalid VCS metadata: {error}")
     return errors
 
 
 def main() -> int:
+    if len(sys.argv) > 2:
+        print("usage: check-package-contents.py [PACKAGE_DIRECTORY]", file=sys.stderr)
+        return 2
+    directory = (Path(sys.argv[1]).resolve() if len(sys.argv) == 2
+                 else release.target_directory() / "package")
     errors: list[str] = []
+    commit = release.revision()
+    tracked = set(release.answer(["git", "ls-files", "-z"], cwd=ROOT).split("\0"))
     workspace_names = workspace_package_names()
     policy_names = set(PACKAGE_POLICY)
     if workspace_names != policy_names:
@@ -231,10 +246,10 @@ def main() -> int:
 
     version = package_version()
     expected_archives = {
-        PACKAGE_DIRECTORY / f"{package_name}-{version}.crate"
+        directory / f"{package_name}-{version}.crate"
         for package_name in policy_names
     }
-    actual_archives = set(PACKAGE_DIRECTORY.glob(f"*-{version}.crate"))
+    actual_archives = set(directory.glob("*.crate"))
     unexpected_archives = actual_archives - expected_archives
     if unexpected_archives:
         errors.append(
@@ -243,7 +258,7 @@ def main() -> int:
         )
 
     for package_name, package_policy in sorted(PACKAGE_POLICY.items()):
-        errors.extend(check_archive(package_name, version, package_policy))
+        errors.extend(check_archive(package_name, version, package_policy, commit, tracked, directory))
 
     if errors:
         print("package-content check failed:", file=sys.stderr)

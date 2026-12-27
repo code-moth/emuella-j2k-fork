@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import gzip
+import hashlib
 import importlib.util
 import io
+import json
 import shutil
 import stat
 import sys
@@ -14,18 +17,25 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unittest import mock
 
 sys.dont_write_bytecode = True
 
 import release_bundle as release  # noqa: E402
 
-SPEC = importlib.util.spec_from_file_location(
-    "package_c_library", Path(__file__).with_name("package-c-library.py")
-)
-c_library = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(c_library)
+
+def load_script(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(f"{name}.py"))
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    return script
+
+
+c_library = load_script("package-c-library")
+cargo = load_script("check-package-contents")
+distributions = load_script("check-python-distributions")
+package_python = load_script("package-python")
 
 NAME = "tool-1.0-target"
 CONTENTS = release.Contents(
@@ -167,8 +177,117 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(environment["PATH"], "y")
 
 
+class CrateTests(unittest.TestCase):
+    def test_archive_binds_revision_and_contents_even_without_ci(self) -> None:
+        crate = "emuella-jpip"
+        source = release.ROOT / "crates" / crate
+        files = {f.name: f.read_bytes() for f in source.iterdir() if f.is_file()}
+        files["Cargo.toml.orig"] = files.pop("Cargo.toml")
+        files["Cargo.toml"] = b'[package]\nname="emuella-jpip"\nversion="1"\nlicense="Apache-2.0"'
+        vcs = {"git": {"sha1": "abc"}, "path_in_vcs": f"crates/{crate}"}
+        files[".cargo_vcs_info.json"] = json.dumps(vcs).encode()
+        files["Cargo.lock"] = b"version = 4"
+        tracked = {f"crates/{crate}/{name}" for name in files}
+        with tempfile.TemporaryDirectory() as temporary:
+            def check(commit="abc", **changes):
+                with tarfile.open(Path(temporary) / f"{crate}-1.crate", "w:gz") as output:
+                    for name, data in (files | changes).items():
+                        member = tarfile.TarInfo(f"{crate}-1/{name}")
+                        member.size = len(data)
+                        output.addfile(member, io.BytesIO(data))
+                return cargo.check_archive(crate, "1", cargo.PACKAGE_POLICY[crate], commit,
+                                           tracked, Path(temporary))
+
+            self.assertEqual(check(), [])
+            self.assertIn("stale, dirty or misplaced", " ".join(check("def")))
+            for name in ("README.md", "extra.md"):
+                self.assertIn("unexpected or stale", " ".join(check(**{name: b"unrelated"})))
+            del files["Cargo.toml.orig"]
+            self.assertIn("missing members", " ".join(check()))
+
+
+class PythonTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.place = Path(temporary.name)
+
+    def test_notice_staging_never_replaces_a_file_and_cleans_up_after_failure(self):
+        backend = package_python.emuella_build
+        source = self.place / "share/doc/rust/COPYRIGHT-library.html"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"notice")
+        destination = self.place / release.RUST_NOTICES
+        with (
+            mock.patch.object(backend, "__file__", str(self.place / "backend.py")),
+            mock.patch.object(backend.subprocess, "check_output", return_value=str(self.place)),
+        ):
+            with self.assertRaisesRegex(ValueError, "build failed"), backend.rust_notices():
+                self.assertEqual(destination.read_bytes(), source.read_bytes())
+                raise ValueError("build failed")
+            self.assertFalse(destination.exists())
+            destination.write_bytes(b"existing")
+            with self.assertRaises(FileExistsError), backend.rust_notices():
+                self.fail("overwrote an existing file")
+            self.assertEqual(destination.read_bytes(), b"existing")
+
+    def test_both_wheels_require_exact_members_notices_tags_records_and_binary(self):
+        project = distributions.PROJECT["project"]
+        info = distributions.INFO
+        tag = "cp310-abi3-" + ("win_amd64" if release.WINDOWS else "manylinux_2_34_x86_64")
+        wheel = self.place / f"{distributions.DIST}-{tag}.whl"
+        binary = self.place / "extension"
+        binary.write_bytes(b"\x7fELF from this build")
+        metadata = [
+            f"Name: {project['name']}", f"Version: {project['version']}",
+            f"License-Expression: {project['license']}", f"License-File: {release.RUST_NOTICES}",
+            f"Requires-Python: {project['requires-python']}",
+            *[f"Requires-Dist: {value}" for value in project["dependencies"]],
+            *[f"Classifier: {value}" for value in project["classifiers"]],
+        ]
+        notice = f"{info}/licenses/{release.RUST_NOTICES}"
+        files = {
+            package_python.MEMBER: binary.read_bytes(),
+            "emuella_j2k/__init__.py": b"",
+            f"{info}/METADATA": "\n".join(metadata).encode(),
+            f"{info}/WHEEL": f"Tag: {tag}\n".encode(),
+            f"{info}/sboms/emuella-j2k-python.cyclonedx.json": b"{}",
+            notice: b"rust notices",
+        }
+
+        def inspect(label, changes):
+            members = files | changes
+            record = []
+            with zipfile.ZipFile(wheel, "w") as archive:
+                for name, data in members.items():
+                    if data is None:
+                        continue
+                    archive.writestr(name, data)
+                    digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+                    record.append(f"{name},sha256={digest},{len(data)}\n")
+                record.append(f"{info}/RECORD,,\n")
+                archive.writestr(f"{info}/RECORD", "".join(record))
+            errors = []
+            distributions.check_wheel(wheel, binary, PurePosixPath(package_python.MEMBER),
+                                      label, self.place, {release.RUST_NOTICES: files[notice]}, errors)
+            return errors
+
+        cases = [
+            ({notice: None}, "missing members"),
+            ({notice: b"outdated"}, "legal file content differs"),
+            ({"extra.md": b"unexpected"}, "unexpected or missing"),
+            ({package_python.MEMBER: b"another build"}, package_python.MEMBER),
+            ({f"{info}/WHEEL": b"Tag: cp311-abi3-win_amd64\n"}, "unexpected platform"),
+        ]
+        for label in ("wheel", "rebuilt-wheel"):
+            self.assertEqual(inspect(label, {}), [])
+            for changes, message in cases:
+                with self.subTest(label=label, changes=changes):
+                    self.assertIn(message, " ".join(inspect(label, changes)))
+
+
 class DescriptionTests(unittest.TestCase):
-    """The `pkg-config` file, and our reading of it where there is no `pkg-config`."""
+    """The actual discovery tool must agree with the packaged library."""
 
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory(prefix="a (place) ")
@@ -185,18 +304,33 @@ class DescriptionTests(unittest.TestCase):
         self.assertTrue(found["Libs"][1].startswith("-lemuella_j2k_capi"))
         self.assertEqual(len(found["Libs.private"]), len(c_library.SYSTEM_LIBRARIES))
 
-    @unittest.skipIf(release.WINDOWS or shutil.which("pkg-config") is None, "needs pkg-config")
+    @unittest.skipUnless(c_library.os.environ.get("PKG_CONFIG") or shutil.which("pkg-config")
+                         or shutil.which("pkgconf"), "needs pkg-config")
     def test_pkg_config_reads_it_as_we_do(self) -> None:
         environment = release.clean_environment()
         found = c_library.flags(self.folder, environment)
         self.assertEqual(found["Libs.private"], [f"-l{n}" for n in c_library.SYSTEM_LIBRARIES])
         path = self.folder / c_library.PC
+        # A field our parser ignores must still stop packaging on *both* platforms.
+        original = path.read_bytes()
+        parsed = c_library.expand(path)
+        path.write_bytes(original + b"Requires: emuella-deliberately-missing\n")
+        self.assertEqual(c_library.expand(path), parsed)
+        with self.assertRaises(release.ReleaseError):
+            c_library.flags(self.folder, environment)
+        path.write_bytes(original)
         with (
             mock.patch.object(c_library, "expand", return_value=c_library.expand(path)
                               | {"Libs": ["-lother"]}),
             self.assertRaisesRegex(release.ReleaseError, "differently"),
         ):
             c_library.flags(self.folder, environment)
+
+    def test_wrong_library_and_accidental_dynamic_linkage_fail(self) -> None:
+        with mock.patch.object(release, "answer", return_value="loaded=wrong-library"):
+            for link in ("shared", "static"):
+                with self.assertRaisesRegex(release.ReleaseError, "loaded"):
+                    c_library.run_consumer(Path("consumer"), self.folder, self.folder, {}, link)
 
 
 class ArgumentTests(unittest.TestCase):
