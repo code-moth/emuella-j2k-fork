@@ -251,8 +251,11 @@ fit the coefficient store.
 
 The low-level `parse_component_quantization` and profile-specific packet
 interfaces expose unsigned exponents. They return `Unsupported` for a
-negative derived step that they cannot represent. General decoding,
-including from a positioned source, resolves signed steps independently.
+negative derived step that they cannot represent. For reversible HT,
+the profile-specific packet interfaces report the exponent plus one
+before Maxshift for bands with positive capacity. They check for zero
+using the declared guard bits. General decoding, including from a
+positioned source, resolves signed steps independently.
 The [general encoder](general-encode.md) continues to require non-negative
 derived exponents.
 

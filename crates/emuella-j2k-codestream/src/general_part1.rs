@@ -9125,7 +9125,7 @@ mod tests {
         assert_round_trip(&spec, &[(8, false), (12, true)]);
     }
 
-    fn assert_zero_plane_contribution_rejected(result: Result<DecodedImage>) {
+    fn assert_zero_plane_contribution_rejected<T: core::fmt::Debug>(result: Result<T>) {
         assert!(
             matches!(
                 result,
@@ -9141,6 +9141,15 @@ mod tests {
 
     #[test]
     fn reversible_ht_uses_the_declared_guards_to_validate_zero_planes() {
+        let packets = |bytes: &[u8]| {
+            let parsed = parse(bytes).unwrap();
+            parse_default_precinct_lrcp_packets(
+                bytes,
+                &parsed,
+                tile_rects(&parsed).unwrap()[0],
+                tile_payload(bytes, &parsed.tiles[0]).unwrap(),
+            )
+        };
         for sample in [128, 129] {
             let mut bytes = encode_htj2k_grayscale_u8_one_decomp(GrayscaleU8Encode {
                 width: 2,
@@ -9151,14 +9160,30 @@ mod tests {
             .unwrap();
             let qcd = find_marker(&bytes, 0, Marker::Qcd).unwrap();
             assert_eq!(bytes[qcd + 4], 1 << 5);
-            bytes[qcd + 5] = 0;
-            let result = decode_general_part1(&bytes, None, None);
-            if sample == 128 {
-                assert_eq!(result.unwrap().components[0].samples, [128; 4]);
-            } else {
-                assert_zero_plane_contribution_rejected(result);
+            if sample == 129 {
+                // One LL plane, represented as exponent plus one in the
+                // public HT packet result, even when the guard count changes.
+                assert_eq!(packets(&bytes).unwrap()[0].available_bitplanes, 2);
+                bytes[qcd + 4] = 2 << 5;
+                bytes[qcd + 5] = 0;
+                assert_eq!(packets(&bytes).unwrap()[0].available_bitplanes, 1);
+                let decoded = decode_general_part1(&bytes, None, None).unwrap();
+                assert_eq!(decoded.components[0].samples, [129; 4]);
+            }
+            for (guards, exponent) in [(1, 0), (0, 1)] {
+                bytes[qcd + 4] = guards << 5;
+                bytes[qcd + 5] = exponent << 3;
+                let result = decode_general_part1(&bytes, None, None);
+                if sample == 128 {
+                    assert_eq!(result.unwrap().components[0].samples, [128; 4]);
+                    assert!(packets(&bytes).unwrap().is_empty());
+                } else {
+                    assert_zero_plane_contribution_rejected(result);
+                    assert_zero_plane_contribution_rejected(packets(&bytes));
+                }
             }
             bytes[qcd + 4] = 0;
+            bytes[qcd + 5] = 0;
             assert!(matches!(
                 parse(&bytes),
                 Err(CodestreamError::InvalidMarker {
@@ -9168,6 +9193,25 @@ mod tests {
                 }) if offset == qcd
             ));
         }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn reversible_ht_checks_zero_planes_before_bounded_header_admission() {
+        let mut bytes = encode_htj2k_high_component_test_fixture(3, 5, 4).unwrap();
+        assert!(admit_htj2k_high_component_decode(&bytes).unwrap());
+        // The last component has Maxshift and one guard bit. Its LL
+        // contribution needs a plane even though the component is discarded.
+        let parsed = parse(&bytes).unwrap();
+        let qcc = parsed
+            .markers
+            .iter()
+            .rfind(|m| m.marker == Marker::Qcc)
+            .unwrap()
+            .data_offset;
+        assert_eq!(bytes[qcc..qcc + 2], [3, 1 << 5]);
+        bytes[qcc + 2] = 0;
+        assert_zero_plane_contribution_rejected(admit_htj2k_high_component_decode(&bytes));
     }
 
     #[test]

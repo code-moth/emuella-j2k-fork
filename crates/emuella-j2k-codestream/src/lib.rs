@@ -294,16 +294,18 @@ impl ComponentQuantization {
 
     fn available_bitplanes(&self, subband_index: usize, entropy_coder: EntropyCoder) -> Result<u8> {
         let step = self.resolved_step(subband_index, None)?;
-        let guards = if self.style == transform::QuantizationStyle::NoQuantization
+        let planes = step.magnitude_planes(self.guard_bits)?;
+        if planes != 0
+            && self.style == transform::QuantizationStyle::NoQuantization
             && entropy_coder == EntropyCoder::HtBlockCoding
         {
-            // The HT transfer resolves its QCD guard-bit contribution after
-            // packet planning, so retain the exponent representation here.
-            2
+            // The HT transfer resolves guard bits after packet planning.
+            // Retain exponent plus one for data-bearing bands, but keep
+            // zero visible so the packet reader can reject a contribution.
+            step.magnitude_planes(2)
         } else {
-            self.guard_bits
-        };
-        step.magnitude_planes(guards)
+            Ok(planes)
+        }
     }
 }
 
