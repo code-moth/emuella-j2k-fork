@@ -337,9 +337,9 @@ impl Reversible53Config {
     /// Scratch elements required by [`forward_reversible_5_3`] and
     /// [`inverse_reversible_5_3`].
     ///
-    /// The transform is allocation-free: callers provide a column line buffer,
-    /// a read buffer, and a coefficient buffer, each sized for the longer plane
-    /// axis.
+    /// Callers provide a temporary row or column, a read buffer and a
+    /// coefficient buffer, each sized for the longer plane axis. The
+    /// transform uses no heap storage beyond those buffers.
     pub const fn scratch_len(self) -> usize {
         3 * max_usize(self.width, self.height)
     }
@@ -1081,9 +1081,9 @@ pub fn forward_irreversible_9_7_f64_line(
 /// `line` holds one row or column of a level in the layout that function
 /// reads, its `low_samples` low-pass coefficients first, and its first
 /// sample lies in band `first`; `read` is scratch of at least `line.len()`
-/// samples. That function applies exactly this to every row, with its
-/// horizontal edges, and then to every column, with its vertical edges, and
-/// each line's result depends on that line alone. Doing the same in any
+/// samples. The plane form applies the same arithmetic across rows with
+/// its horizontal edges, then down columns with its vertical edges.
+/// Each line's result depends on that line alone. Doing the same in any
 /// order of rows, and then of columns, therefore gives the same samples and
 /// fails exactly where it fails, so callers may share one level's lines
 /// among threads. The arithmetic is checked: a line whose synthesis leaves
@@ -3049,21 +3049,36 @@ mod irreversible_encode_tests {
             assert!(!other.is_allocation_failure(), "{other:?}");
         }
     }
+}
+
+#[cfg(test)]
+mod vertical_tests {
+    use super::*;
+
+    // Include the last two heights covered by the visited bitset and the
+    // first height that falls back to column gathering.
+    const SHAPES: &[(usize, usize, usize)] = &[
+        (1, 1, 1),
+        (1, 2, 1),
+        (2, 1, 2),
+        (3, 4, 5),
+        (3, 5, 8),
+        (4, 5, 8),
+        (6, 7, 11),
+        (7, 9, 16),
+        (16, 16, 16),
+        (17, 19, 32),
+        (19, 23, 32),
+        (64, 64, 64),
+        (33, 65, 128),
+        (2, 32_767, 3),
+        (3, 32_768, 5),
+        (2, 32_769, 3),
+    ];
 
     #[test]
     fn row_major_vertical_5_3_matches_line_reference_bit_for_bit() {
-        for &(width, height, stride) in &[
-            (1, 1, 1),
-            (1, 2, 1),
-            (2, 1, 2),
-            (3, 4, 5),
-            (4, 5, 8),
-            (7, 9, 16),
-            (16, 16, 16),
-            (17, 19, 32),
-            (64, 64, 64),
-            (33, 65, 128),
-        ] {
+        for &(width, height, stride) in SHAPES {
             for h_first in [TransformBand::Low, TransformBand::High] {
                 for v_first in [TransformBand::Low, TransformBand::High] {
                     let edges = Reversible53Edges {
@@ -3079,7 +3094,7 @@ mod irreversible_encode_tests {
                         sample_range: ComponentSampleRange::signed(16),
                         edges,
                     };
-                    let mut source = vec![0x7fff_i32; height * stride];
+                    let mut source = vec![0x7fff_i32; (height - 1) * stride + width];
                     for y in 0..height {
                         for x in 0..width {
                             let v = ((y * 131 + x * 37 + 17) % 1021) as i32 - 510;
@@ -3087,7 +3102,7 @@ mod irreversible_encode_tests {
                         }
                     }
 
-                    // Reference forward: column-by-column line transform, then rows.
+                    // Apply the original line transform to columns, then rows.
                     let mut ref_fwd = source.clone();
                     let max_axis = max_usize(width, height);
                     let mut line = vec![0_i32; max_axis];
@@ -3140,15 +3155,7 @@ mod irreversible_encode_tests {
 
     #[test]
     fn row_major_vertical_9_7_matches_line_reference_bit_for_bit() {
-        for &(width, height, stride) in &[
-            (1, 1, 1),
-            (1, 2, 1),
-            (3, 5, 8),
-            (6, 7, 11),
-            (16, 16, 16),
-            (19, 23, 32),
-            (64, 64, 64),
-        ] {
+        for &(width, height, stride) in SHAPES {
             for h_first in [TransformBand::Low, TransformBand::High] {
                 for v_first in [TransformBand::Low, TransformBand::High] {
                     let edges = Irreversible97Edges {
@@ -3163,8 +3170,9 @@ mod irreversible_encode_tests {
                         stride,
                         edges,
                     };
-                    let mut src_f32 = vec![999.25_f32; height * stride];
-                    let mut src_f64 = vec![999.25_f64; height * stride];
+                    let len = (height - 1) * stride + width;
+                    let mut src_f32 = vec![999.25_f32; len];
+                    let mut src_f64 = vec![999.25_f64; len];
                     for y in 0..height {
                         for x in 0..width {
                             let v = ((y * 97 + x * 41 + 13) % 509) as f64 - 254.25;
@@ -3173,168 +3181,139 @@ mod irreversible_encode_tests {
                         }
                     }
 
-                    let max_axis = max_usize(width, height);
-
-                    // f32 bit-for-bit parity (forward and inverse)
-                    let mut ref_fwd_32 = src_f32.clone();
-                    let mut line_32 = vec![0.0_f32; max_axis];
-                    let mut work_32 = vec![0.0_f32; max_axis];
-                    for x in 0..width {
-                        copy_strided_f32_column_to_line(
-                            &ref_fwd_32,
-                            stride,
-                            x,
-                            &mut line_32[..height],
-                        );
-                        forward_irreversible_9_7_line(
-                            &mut line_32[..height],
-                            edges.vertical_low_samples,
-                            edges.vertical_first,
-                            &mut work_32[..height],
-                        );
-                        write_f32_line_to_strided_column(
-                            &mut ref_fwd_32,
-                            stride,
-                            x,
-                            &line_32[..height],
-                        );
-                    }
-                    for y in 0..height {
-                        let start = y * stride;
-                        forward_irreversible_9_7_line(
-                            &mut ref_fwd_32[start..start + width],
-                            edges.horizontal_low_samples,
-                            edges.horizontal_first,
-                            &mut work_32[..width],
-                        );
-                    }
-
-                    let mut scratch_32 = vec![0.0_f32; config.scratch_len()];
-                    let mut got_fwd_32 = src_f32.clone();
-                    forward_irreversible_9_7(&mut got_fwd_32, config, &mut scratch_32).unwrap();
-                    assert_eq!(
-                        got_fwd_32.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                        ref_fwd_32.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                    check_irreversible(
+                        config,
+                        src_f32,
+                        forward_irreversible_9_7,
+                        inverse_irreversible_9_7,
+                        f32::to_bits,
                     );
-
-                    let mut ref_inv_32 = ref_fwd_32.clone();
-                    for y in 0..height {
-                        let start = y * stride;
-                        inverse_irreversible_9_7_line(
-                            &mut ref_inv_32[start..start + width],
-                            edges.horizontal_low_samples,
-                            edges.horizontal_first,
-                            &mut work_32[..width],
-                        );
-                    }
-                    for x in 0..width {
-                        copy_strided_f32_column_to_line(
-                            &ref_inv_32,
-                            stride,
-                            x,
-                            &mut line_32[..height],
-                        );
-                        inverse_irreversible_9_7_line(
-                            &mut line_32[..height],
-                            edges.vertical_low_samples,
-                            edges.vertical_first,
-                            &mut work_32[..height],
-                        );
-                        write_f32_line_to_strided_column(
-                            &mut ref_inv_32,
-                            stride,
-                            x,
-                            &line_32[..height],
-                        );
-                    }
-
-                    let mut got_inv_32 = ref_fwd_32.clone();
-                    inverse_irreversible_9_7(&mut got_inv_32, config, &mut scratch_32).unwrap();
-                    assert_eq!(
-                        got_inv_32.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                        ref_inv_32.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-                    );
-
-                    // f64 bit-for-bit parity (forward and inverse)
-                    let mut ref_fwd_64 = src_f64.clone();
-                    let mut line_64 = vec![0.0_f64; max_axis];
-                    let mut work_64 = vec![0.0_f64; max_axis];
-                    for x in 0..width {
-                        copy_strided_f32_column_to_line(
-                            &ref_fwd_64,
-                            stride,
-                            x,
-                            &mut line_64[..height],
-                        );
-                        forward_irreversible_9_7_line(
-                            &mut line_64[..height],
-                            edges.vertical_low_samples,
-                            edges.vertical_first,
-                            &mut work_64[..height],
-                        );
-                        write_f32_line_to_strided_column(
-                            &mut ref_fwd_64,
-                            stride,
-                            x,
-                            &line_64[..height],
-                        );
-                    }
-                    for y in 0..height {
-                        let start = y * stride;
-                        forward_irreversible_9_7_line(
-                            &mut ref_fwd_64[start..start + width],
-                            edges.horizontal_low_samples,
-                            edges.horizontal_first,
-                            &mut work_64[..width],
-                        );
-                    }
-
-                    let mut scratch_64 = vec![0.0_f64; config.scratch_len()];
-                    let mut got_fwd_64 = src_f64.clone();
-                    forward_irreversible_9_7_f64(&mut got_fwd_64, config, &mut scratch_64).unwrap();
-                    assert_eq!(
-                        got_fwd_64.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                        ref_fwd_64.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-                    );
-
-                    let mut ref_inv_64 = ref_fwd_64.clone();
-                    for y in 0..height {
-                        let start = y * stride;
-                        inverse_irreversible_9_7_line(
-                            &mut ref_inv_64[start..start + width],
-                            edges.horizontal_low_samples,
-                            edges.horizontal_first,
-                            &mut work_64[..width],
-                        );
-                    }
-                    for x in 0..width {
-                        copy_strided_f32_column_to_line(
-                            &ref_inv_64,
-                            stride,
-                            x,
-                            &mut line_64[..height],
-                        );
-                        inverse_irreversible_9_7_line(
-                            &mut line_64[..height],
-                            edges.vertical_low_samples,
-                            edges.vertical_first,
-                            &mut work_64[..height],
-                        );
-                        write_f32_line_to_strided_column(
-                            &mut ref_inv_64,
-                            stride,
-                            x,
-                            &line_64[..height],
-                        );
-                    }
-
-                    let mut got_inv_64 = ref_fwd_64.clone();
-                    inverse_irreversible_9_7_f64(&mut got_inv_64, config, &mut scratch_64).unwrap();
-                    assert_eq!(
-                        got_inv_64.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                        ref_inv_64.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                    check_irreversible(
+                        config,
+                        src_f64,
+                        forward_irreversible_9_7_f64,
+                        inverse_irreversible_9_7_f64,
+                        f64::to_bits,
                     );
                 }
+            }
+        }
+    }
+
+    fn check_irreversible<T: IrreversibleSample + Default, Bits: Eq + fmt::Debug>(
+        config: Irreversible97Config,
+        mut plane: Vec<T>,
+        forward: impl Fn(&mut [T], Irreversible97Config, &mut [T]) -> Result<(), TransformError>,
+        inverse: impl Fn(&mut [T], Irreversible97Config, &mut [T]) -> Result<(), TransformError>,
+        bits: impl Fn(T) -> Bits,
+    ) {
+        let Irreversible97Config {
+            width,
+            height,
+            stride,
+            edges,
+        } = config;
+        let mut expected = plane.clone();
+        let mut line = vec![T::default(); height];
+        let mut work = vec![T::default(); width.max(height)];
+        let mut scratch = vec![T::default(); config.scratch_len()];
+        let compare = |actual: &[T], expected: &[T]| {
+            for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+                assert_eq!(bits(a), bits(b), "{config:?}, sample {i}");
+            }
+        };
+        for x in 0..width {
+            copy_strided_f32_column_to_line(&expected, stride, x, &mut line);
+            forward_irreversible_9_7_line(
+                &mut line,
+                edges.vertical_low_samples,
+                edges.vertical_first,
+                &mut work,
+            );
+            write_f32_line_to_strided_column(&mut expected, stride, x, &line);
+        }
+        for row in expected.chunks_mut(stride) {
+            forward_irreversible_9_7_line(
+                &mut row[..width],
+                edges.horizontal_low_samples,
+                edges.horizontal_first,
+                &mut work,
+            );
+        }
+        forward(&mut plane, config, &mut scratch).unwrap();
+        compare(&plane, &expected);
+
+        for row in expected.chunks_mut(stride) {
+            inverse_irreversible_9_7_line(
+                &mut row[..width],
+                edges.horizontal_low_samples,
+                edges.horizontal_first,
+                &mut work,
+            );
+        }
+        for x in 0..width {
+            copy_strided_f32_column_to_line(&expected, stride, x, &mut line);
+            inverse_irreversible_9_7_line(
+                &mut line,
+                edges.vertical_low_samples,
+                edges.vertical_first,
+                &mut work,
+            );
+            write_f32_line_to_strided_column(&mut expected, stride, x, &line);
+        }
+        inverse(&mut plane, config, &mut scratch).unwrap();
+        compare(&plane, &expected);
+    }
+
+    #[test]
+    fn vertical_arithmetic_preserves_wide_sums_and_refuses_overflow() {
+        // A single column isolates the vertical pass. The middle element
+        // is padding, so even a non-finite value there must be ignored.
+        for y0 in [0, 1] {
+            let config = Reversible53Config {
+                width: 1,
+                height: 2,
+                stride: 2,
+                edges: Reversible53Edges::from_tile_origin(0, y0, 1, 2),
+                sample_range: ComponentSampleRange::signed(32),
+            };
+            for value in [i32::MIN, i32::MAX] {
+                let mut plane = [value, 42, value];
+                forward_reversible_5_3(&mut plane, config, &mut [0; 6]).unwrap();
+                assert_eq!(plane, [value, 42, 0]);
+                inverse_reversible_5_3(&mut plane, config, &mut [0; 6]).unwrap();
+                assert_eq!(plane, [value, 42, value]);
+            }
+            for transform in [forward_reversible_5_3, inverse_reversible_5_3] {
+                let mut plane = [i32::MAX, 42, i32::MIN];
+                assert_eq!(
+                    transform(&mut plane, config, &mut [0; 6]),
+                    Err(TransformError::ArithmeticOverflow)
+                );
+                assert_eq!(plane[1], 42);
+            }
+
+            let config = Irreversible97Config {
+                width: 1,
+                height: 2,
+                stride: 2,
+                edges: Irreversible97Edges::from_tile_origin(0, y0, 1, 2),
+            };
+            for transform in [forward_irreversible_9_7, inverse_irreversible_9_7] {
+                let mut plane = [f32::MAX, f32::NAN, f32::MAX];
+                assert_eq!(
+                    transform(&mut plane, config, &mut [0.0; 4]),
+                    Err(TransformError::NonFiniteSample { index: 0 })
+                );
+                assert!(plane[1].is_nan());
+            }
+            for transform in [forward_irreversible_9_7_f64, inverse_irreversible_9_7_f64] {
+                let mut plane = [f64::MAX, f64::NAN, f64::MAX];
+                assert_eq!(
+                    transform(&mut plane, config, &mut [0.0; 4]),
+                    Err(TransformError::NonFiniteSample { index: 0 })
+                );
+                assert!(plane[1].is_nan());
             }
         }
     }
