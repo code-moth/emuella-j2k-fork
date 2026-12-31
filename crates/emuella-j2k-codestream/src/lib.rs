@@ -227,9 +227,8 @@ impl ResolvedStep {
         "quantization exponent and guard bits produce no decodable magnitude bitplanes";
 
     fn checked_magnitude_planes(self, guards: u8) -> Option<u8> {
-        // ISO/IEC 15444-1 Eq. E-2 gives M_b = G + exponent - 1. Zero is valid
-        // and admits only empty code-blocks in that sub-band; negative values
-        // and u8 overflow are invalid.
+        // E-2 allows zero. Only the packet reader can check that such
+        // a band carries no magnitude data (B.10.5).
         u8::try_from(self.exponent + i16::from(guards) - 1).ok()
     }
 
@@ -381,108 +380,6 @@ mod reversible_quantization_tests {
     }
 
     #[test]
-    fn scalar_expounded_zero_magnitude_bitplanes_decodes_empty_and_refuses_coded_blocks() {
-        // A uniform 8x8 image has zero detail coefficients after one 9/7 level,
-        // so its HL/LH/HH code-blocks carry no coding passes.
-        let flat = [128_u8; 64];
-        let mut ht_flat = encode_htj2k_grayscale_u8_one_decomp(GrayscaleU8Encode {
-            width: 8,
-            height: 8,
-            samples: &flat,
-            stride_bytes: 8,
-        })
-        .unwrap();
-        // Rewrite the reversible QCD to scalar-expounded with 1 guard bit and
-        // an HH exponent of 0 (M_b = 1 + 0 - 1 = 0), and switch COD to 9/7.
-        let rewrite_to_zero_hh_plane = |codestream: &mut Vec<u8>| {
-            if let Some(cap) = find_marker(codestream, 0, Marker::Cap) {
-                // Set Ccap^15 bit 5 (HTIRV) so the HT CAP marker admits 9/7.
-                codestream[cap + 9] |= 0x20;
-            }
-            let cod = find_marker(codestream, 0, Marker::Cod).unwrap();
-            codestream[cod + 13] = 0; // irreversible 9/7 transform
-            let qcd = find_marker(codestream, 0, Marker::Qcd).unwrap();
-            let old_len = usize::from(u16::from_be_bytes([
-                codestream[qcd + 2],
-                codestream[qcd + 3],
-            ]));
-            // Sqcd: 1 guard bit (0x20) | ScalarExpounded (0x02) = 0x22.
-            // Four 16-bit (exponent << 11 | mantissa) steps: LL/HL/LH have
-            // exponent 9 (M_b = 9), HH has exponent 0, mantissa 403 (M_b = 0).
-            let mut replacement = Vec::with_capacity(13);
-            replacement.extend_from_slice(&[0xff, 0x5c]);
-            replacement.extend_from_slice(&11_u16.to_be_bytes());
-            replacement.push((1 << 5) | 2);
-            for (exp, mant) in [(9_u16, 0_u16), (9, 0), (9, 0), (0, 403)] {
-                replacement.extend_from_slice(&((exp << 11) | mant).to_be_bytes());
-            }
-            let diff = replacement.len() as isize - (old_len + 2) as isize;
-            codestream.splice(qcd..qcd + old_len + 2, replacement);
-            let _ = diff;
-        };
-
-        rewrite_to_zero_hh_plane(&mut ht_flat);
-        let parsed = parse(&ht_flat).unwrap();
-        let quantization = parse_component_quantization(&ht_flat, &parsed, 4).unwrap();
-        assert_eq!(quantization[0].guard_bits, 1);
-        assert_eq!(quantization[0].steps[3].exponent, 0);
-        assert_eq!(
-            quantization[0]
-                .available_bitplanes(3, EntropyCoder::HtBlockCoding)
-                .unwrap(),
-            0
-        );
-        let decoded = decode_general_part1(&ht_flat, None, None).unwrap();
-        assert_eq!(decoded.width, 8);
-        assert_eq!(decoded.height, 8);
-        assert_eq!(decoded.components[0].samples.len(), 64);
-
-        // If the HH sub-band with M_b = 0 actually carries a coded HT block
-        // (checkerboard excites HH), decoding must still fail closed.
-        let mut checkerboard = [0_u8; 64];
-        for y in 0..8 {
-            for x in 0..8 {
-                checkerboard[y * 8 + x] = if (x + y) % 2 == 0 { 240 } else { 16 };
-            }
-        }
-        let mut ht_coded_hh = encode_htj2k_grayscale_u8_one_decomp(GrayscaleU8Encode {
-            width: 8,
-            height: 8,
-            samples: &checkerboard,
-            stride_bytes: 8,
-        })
-        .unwrap();
-        rewrite_to_zero_hh_plane(&mut ht_coded_hh);
-        assert!(decode_general_part1(&ht_coded_hh, None, None).is_err());
-
-        // Classic Part 1 irreversible codestream with M_b = 0 in HH also
-        // decodes when HH is empty and refuses when HH is coded.
-        let classic_options = general_encode::GeneralEncodeOptions {
-            decomposition_levels: 1,
-            ..general_encode::GeneralEncodeOptions::default()
-        };
-        let flat_component = general_encode::GeneralEncodeComponent::new(8, false, &flat, 8);
-        let mut classic_flat = general_encode::encode(
-            &general_encode::GeneralEncodeImage::new(8, 8, &[flat_component]),
-            &classic_options,
-        )
-        .unwrap();
-        rewrite_to_zero_hh_plane(&mut classic_flat);
-        let decoded = decode_general_part1(&classic_flat, None, None).unwrap();
-        assert_eq!(decoded.components[0].samples.len(), 64);
-
-        let checker_component =
-            general_encode::GeneralEncodeComponent::new(8, false, &checkerboard, 8);
-        let mut classic_coded_hh = general_encode::encode(
-            &general_encode::GeneralEncodeImage::new(8, 8, &[checker_component]),
-            &classic_options,
-        )
-        .unwrap();
-        rewrite_to_zero_hh_plane(&mut classic_coded_hh);
-        assert!(decode_general_part1(&classic_coded_hh, None, None).is_err());
-    }
-
-    #[test]
     fn scalar_derived_subband_count_admits_zero_plane_finest_level() {
         let make = |guard_bits: u8, exponent: u8| QuantizationDeclaration {
             marker: Marker::Qcd,
@@ -496,14 +393,13 @@ mod reversible_quantization_tests {
             },
             serves_tiles: false,
         };
-        // G=0, exp=0 -> M_0 = -1 (invalid even for LL).
+        // A negative count excludes LL itself. Zero allows LL and the
+        // first three details. Each extra plane allows one more level.
         assert_eq!(make(0, 0).subband_count(), 0);
-        // G=1, exp=0 -> M_0 = 0 (valid for LL and level 1, invalid at level 2).
         assert_eq!(make(1, 0).subband_count(), 4);
-        // G=3, exp=0 -> M_0 = 2 (valid through level 3 = 10 subbands, rejects 6 levels).
         assert_eq!(make(3, 0).subband_count(), 10);
-        // G=3, exp=3 -> M_0 = 5 (valid through level 6 = 19 subbands, finest band M_b = 0).
         assert_eq!(make(3, 3).subband_count(), 19);
+        assert_eq!(make(7, 31).subband_count(), 1 + 3 * 32);
     }
 
     #[test]
@@ -19238,20 +19134,19 @@ fn walk_tile_packets(
             let component_style = *component_styles
                 .get(component_index)
                 .ok_or(CodestreamError::SizeOverflow)?;
+            let component_index =
+                u16::try_from(component_index).map_err(|_| CodestreamError::SizeOverflow)?;
+            let maxshift = match general_maxshifts {
+                Some(maxshifts) => maxshifts.shift(tile_rect.tile_index, component_index),
+                None => tile_maxshift
+                    .filter(|maxshift| maxshift.component_index == component_index)
+                    .map(|maxshift| maxshift.shift),
+            };
             default_precinct_subbands(
                 topology,
                 component_style,
                 quantization,
-                match general_maxshifts {
-                    Some(maxshifts) => maxshifts.shift(
-                        tile_rect.tile_index,
-                        u16::try_from(component_index)
-                            .map_err(|_| CodestreamError::SizeOverflow)?,
-                    ),
-                    None => tile_maxshift
-                        .filter(|maxshift| usize::from(maxshift.component_index) == component_index)
-                        .map(|maxshift| maxshift.shift),
-                },
+                maxshift,
                 if matches!(
                     packet_organisation.explicit_precinct_permission,
                     ExplicitPrecinctPermission::HtHighComponent
@@ -19266,12 +19161,10 @@ fn walk_tile_packets(
                     PacketBitplaneDomain::ClassicCoefficientStore
                 },
             )
-            .and_then(|subbands| {
-                Ok(DefaultPrecinctComponentState {
-                    component_index: u16::try_from(component_index)
-                        .map_err(|_| CodestreamError::SizeOverflow)?,
-                    subbands,
-                })
+            .map(|subbands| DefaultPrecinctComponentState {
+                component_index,
+                maxshift,
+                subbands,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -19560,17 +19453,21 @@ fn walk_tile_packets(
                                 packet_cursor.resolution,
                                 position,
                             )?;
-                            let shift = general_maxshifts.and_then(|maxshifts| {
-                                maxshifts.shift(tile_rect.tile_index, packet_cursor.component)
-                            });
                             quantiser.available_bitplanes = general_part1::coded_bitplanes(
                                 quantiser.available_bitplanes,
-                                shift,
+                                component_state.maxshift,
                             )?;
                             Some(quantiser)
                         }
                         None => None,
                     };
+                    let available_bitplanes = precinct_quantiser
+                        .map_or(subband.available_bitplanes, |quantiser| {
+                            quantiser.available_bitplanes
+                        });
+                    // A shift adds coding positions, but cannot supply a
+                    // magnitude bit after realignment (Part 1 H.1).
+                    let zero_planes = available_bitplanes == component_state.maxshift.unwrap_or(0);
                     // Visit only the code-blocks whose inclusion is not already
                     // decided against this layer, so a packet costs work in
                     // proportion to the header bits it carries rather than to
@@ -19859,6 +19756,18 @@ fn walk_tile_packets(
                             if ht_coded && codeword_len == 0 && ht_coding_set.is_none() {
                                 continue;
                             }
+                            // Classic passes need a plane even when their bytes
+                            // arrive later. A mixed block with no bytes can
+                            // still turn out to be an HT placeholder (B.3).
+                            if zero_planes
+                                && (codeword_len != 0 || packet_style.code_block_style & 0x40 == 0)
+                            {
+                                return Err(invalid(
+                                    None,
+                                    Some(Marker::Sod),
+                                    "a code-block contribution needs a magnitude bit-plane before Maxshift",
+                                ));
+                            }
                             if let Some(quantiser) = precinct_quantiser
                                 && observer.is_none()
                             {
@@ -19887,10 +19796,7 @@ fn walk_tile_packets(
                                 y: subband.code_block_sample_y(code_block_y)?,
                                 width: subband.code_block_sample_width(code_block_x)?,
                                 height: subband.code_block_sample_height(code_block_y)?,
-                                available_bitplanes: precinct_quantiser
-                                    .map_or(subband.available_bitplanes, |quantiser| {
-                                        quantiser.available_bitplanes
-                                    }),
+                                available_bitplanes,
                                 irreversible_quantization_step: precinct_quantiser
                                     .map_or(subband.irreversible_quantization_step, |quantiser| {
                                         quantiser.step.and_then(ResolvedStep::unsigned)
@@ -26233,6 +26139,7 @@ impl Part1SubbandTopology {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DefaultPrecinctComponentState {
     component_index: u16,
+    maxshift: Option<u8>,
     subbands: Vec<DefaultPrecinctSubband>,
 }
 
@@ -27135,7 +27042,6 @@ fn parse_component_quantization_for_styles_with_markers(
         checked_slice(input, qcd.data_offset, qcd.data_len)?,
         resolved_default_expected_subbands,
         default_style.transform,
-        default_style.entropy_coder,
         Marker::Qcd,
         qcd.offset,
         selected_components.is_none(),
@@ -27220,7 +27126,6 @@ fn parse_component_quantization_for_styles_with_markers(
             &segment[component_index_bytes..],
             expected_subbands_by_component[component_index],
             coding_style.transform,
-            coding_style.entropy_coder,
             Marker::Qcc,
             qcc.offset,
             selected[component_index],
@@ -27279,7 +27184,6 @@ fn parse_quantization_marker_payload(
     segment: &[u8],
     expected_subbands: usize,
     wavelet_transform: WaveletTransform,
-    entropy_coder: EntropyCoder,
     marker: Marker,
     marker_offset: usize,
     enforce_transform_compatibility: bool,
@@ -27375,17 +27279,26 @@ fn parse_quantization_marker_payload(
             }
         }
     }
-    let quantization = ComponentQuantization {
+    // Validate the declared guard bits even for reversible HT, whose
+    // profile-specific packet plans use a different representation.
+    if style != transform::QuantizationStyle::ScalarDerived
+        && steps.iter().any(|&step| {
+            ResolvedStep::from(step)
+                .checked_magnitude_planes(guard_bits)
+                .is_none()
+        })
+    {
+        return Err(invalid(
+            Some(marker_offset),
+            Some(marker),
+            ResolvedStep::NO_MAGNITUDE_PLANES,
+        ));
+    }
+    Ok(ComponentQuantization {
         style,
         guard_bits,
         steps,
-    };
-    if style != transform::QuantizationStyle::ScalarDerived {
-        for subband_index in 0..expected_subbands {
-            quantization.available_bitplanes(subband_index, entropy_coder)?;
-        }
-    }
-    Ok(quantization)
+    })
 }
 
 fn validate_quantization_transform_compatibility(
@@ -34423,7 +34336,6 @@ fn parse_quantization_declaration(
         payload,
         expected_subbands,
         coding_style.transform,
-        coding_style.entropy_coder,
         segment.marker,
         segment.offset,
         false,
@@ -37651,6 +37563,7 @@ mod mixed_placeholder_tests {
         let blocks = methods.len();
         DefaultPrecinctComponentState {
             component_index,
+            maxshift: None,
             subbands: alloc::vec![DefaultPrecinctSubband {
                 index: 0,
                 resolution: 0,

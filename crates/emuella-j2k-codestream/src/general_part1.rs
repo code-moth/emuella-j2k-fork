@@ -6589,7 +6589,7 @@ fn band_step_size<T: IrreversibleSample>(
         });
     let part1 = gain.min(2);
     let extra = i16::from(gain - part1) - resolved.exponent.min(0);
-    // At most five extra bits from a negative exponent with seven
+    // At most six extra bits from a negative exponent with seven
     // guards, and four from three joint splits of an arbitrary level.
     let factor = 1_i32
         .checked_shl(extra as u32)
@@ -9125,6 +9125,155 @@ mod tests {
         assert_round_trip(&spec, &[(8, false), (12, true)]);
     }
 
+    fn assert_zero_plane_contribution_rejected(result: Result<DecodedImage>) {
+        assert!(
+            matches!(
+                result,
+                Err(CodestreamError::InvalidMarker {
+                    marker: Some(Marker::Sod),
+                    message: "a code-block contribution needs a magnitude bit-plane before Maxshift",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn reversible_ht_uses_the_declared_guards_to_validate_zero_planes() {
+        for sample in [128, 129] {
+            let mut bytes = encode_htj2k_grayscale_u8_one_decomp(GrayscaleU8Encode {
+                width: 2,
+                height: 2,
+                samples: &[sample; 4],
+                stride_bytes: 2,
+            })
+            .unwrap();
+            let qcd = find_marker(&bytes, 0, Marker::Qcd).unwrap();
+            assert_eq!(bytes[qcd + 4], 1 << 5);
+            bytes[qcd + 5] = 0;
+            let result = decode_general_part1(&bytes, None, None);
+            if sample == 128 {
+                assert_eq!(result.unwrap().components[0].samples, [128; 4]);
+            } else {
+                assert_zero_plane_contribution_rejected(result);
+            }
+            bytes[qcd + 4] = 0;
+            assert!(matches!(
+                parse(&bytes),
+                Err(CodestreamError::InvalidMarker {
+                    marker: Some(Marker::Qcd),
+                    offset: Some(offset),
+                    message: ResolvedStep::NO_MAGNITUDE_PLANES,
+                }) if offset == qcd
+            ));
+        }
+    }
+
+    #[test]
+    fn expounded_zero_plane_hh_accepts_only_empty_blocks() {
+        use crate::general_encode::{
+            GeneralEncodeBlockCoder::{Classic, HighThroughput, Mixed},
+            GeneralEncodeComponent, GeneralEncodeHtPasses, GeneralEncodeImage,
+            GeneralEncodeOptions,
+            GeneralEncodeQuantization::ScalarExpounded,
+            GeneralEncodeStep,
+        };
+
+        // Stripes have LL and HL data in the same component as the empty HH
+        // band. The checkerboard also has HH data. Keep QCD for component 0.
+        let stripes: [u8; 64] = core::array::from_fn(|i| if i % 2 == 0 { 80 } else { 192 });
+        let checks: [u8; 64] = core::array::from_fn(|i| stripes[(i + i / 8) % 2]);
+        let defaults = [GeneralEncodeStep::new(12, 0).unwrap(); 4];
+        let mut steps = defaults;
+        steps[3] = GeneralEncodeStep::new(12, 403).unwrap();
+        let cleanup = GeneralEncodeHtPasses::Cleanup;
+        for coder in [Classic, HighThroughput(cleanup), Mixed(cleanup)] {
+            let options = GeneralEncodeOptions::default()
+                .with_decomposition_levels(1)
+                .with_block_coder(coder);
+            for (samples, coded_hh) in [(&stripes, false), (&checks, true)] {
+                let components = [
+                    GeneralEncodeComponent::new(8, false, &checks, 8)
+                        .with_quantization(ScalarExpounded(&defaults)),
+                    GeneralEncodeComponent::new(8, false, samples, 8)
+                        .with_quantization(ScalarExpounded(&steps))
+                        .with_guard_bits(1),
+                ];
+                let input =
+                    general_encode::encode(&GeneralEncodeImage::new(8, 8, &components), &options)
+                        .unwrap();
+                let expected = decode_general_part1(&input, None, None).unwrap();
+                assert_eq!(expected.components[0].samples, checks);
+                assert_eq!(expected.components[1].samples, *samples);
+
+                // Change only component 1's HH exponent. Keep one guard bit
+                // and the mantissa 403 in its scalar-expounded QCC.
+                let qcc = find_marker(&input, 0, Marker::Qcc).unwrap();
+                assert_eq!(input[qcc + 4..qcc + 6], [1, 0x22]);
+                let mut zero = input.clone();
+                zero[qcc + 12..qcc + 14].copy_from_slice(&403_u16.to_be_bytes());
+                let parsed = parse(&zero).unwrap();
+                let quantization = parse_component_quantization(&zero, &parsed, 4).unwrap();
+                assert_eq!(quantization[1].steps[3].exponent, 0);
+                assert_eq!(quantization[1].steps[3].mantissa, 403);
+
+                // In the single high-resolution precinct, a QPC can either
+                // remove the HH planes or restore them over a zero-plane QCC.
+                let override_hh = |stream: &[u8], steps: &[u8]| {
+                    let mut payload = vec![1, 1, 0, 0x22];
+                    payload.extend_from_slice(&steps[qcc + 8..qcc + 14]);
+                    crate::part2::precinct_quantiser::tests::with_precincts(
+                        stream,
+                        &[(crate::part2_fixture::QPC, payload)],
+                        &[],
+                    )
+                };
+                let precinct = override_hh(&input, &zero);
+                let restored = override_hh(&zero, &input);
+                let check = |result: Result<DecodedImage>, reject| {
+                    if reject {
+                        assert_zero_plane_contribution_rejected(result);
+                    } else {
+                        assert_eq!(result.unwrap(), expected);
+                    }
+                };
+                check(decode_general_part1(&zero, None, None), coded_hh);
+                for (stream, reject) in
+                    [(&zero, coded_hh), (&precinct, coded_hh), (&restored, false)]
+                {
+                    let source = GeneralPart1Source::open(
+                        source::SliceSource::new(stream),
+                        Part1SourceIndexLimits::default(),
+                    )
+                    .unwrap();
+                    for _ in 0..2 {
+                        check(
+                            source
+                                .decode(
+                                    GeneralPart1Request::default(),
+                                    GeneralPart1Control::default(),
+                                )
+                                .map(Option::unwrap),
+                            reject,
+                        );
+                    }
+                }
+
+                // Even an empty HH cannot make a negative count valid.
+                zero[qcc + 5] = 2;
+                assert!(matches!(
+                    parse(&zero),
+                    Err(CodestreamError::InvalidMarker {
+                        marker: Some(Marker::Qcc),
+                        offset: Some(offset),
+                        message: ResolvedStep::NO_MAGNITUDE_PLANES,
+                    }) if offset == qcc
+                ));
+            }
+        }
+    }
+
     fn irreversible_cod(levels: u8) -> [u8; 14] {
         [0xff, 0x52, 0, 12, 0, 0, 0, 1, 0, levels, 4, 4, 0, 0]
     }
@@ -9201,6 +9350,10 @@ mod tests {
         ] {
             check(levels, &qcd(guards), &[], usize::from(levels), admitted);
         }
+        // RGN applies only after the signed count is known to be valid.
+        let rgn = [0xff, 0x5e, 0, 5, 0, 0, 1];
+        check(2, &qcd(2), &rgn, 2, true);
+        check(2, &qcd(1), &rgn, 2, false);
         check(2, &qcd(1), &irreversible_cod(1), 1, true);
         check(1, &qcd(1), &irreversible_cod(2), 2, false);
         check(1, &qcd(2), &irreversible_cod(2), 2, true);
@@ -9265,12 +9418,20 @@ mod tests {
         let derived = [0xff, 0x5c, 0, 5, 0x61, 0x02, 0x00];
         assert_eq!(decode(&derived), expected);
         let input = step_codestream(8, 2, &derived, &[], &packets);
+        // A shift adds coding positions, but with two guards the finest
+        // band has no magnitude bit to realign. The same pass is impossible.
+        let zero = [0xff, 0x5c, 0, 5, 0x41, 0x02, 0x00];
+        let rgn = [0xff, 0x5e, 0, 5, 0, 0, 1];
+        let impossible = step_codestream(8, 2, &zero, &rgn, &packets);
+        assert_zero_plane_contribution_rejected(decode_general_part1(&impossible, None, None));
+        // A classic pass still needs a plane if its length field is zero.
+        let empty_pass = step_codestream(8, 2, &zero, &[], &[0, 0, 0xe0]);
+        assert_zero_plane_contribution_rejected(decode_general_part1(&empty_pass, None, None));
         // Skip one plane in the packet. With an RGN shift of one the
         // coefficient is background. Clamping the exponent to zero would
         // add a plane and incorrectly move it across the ROI threshold.
         packets[2] = 0xd0 | (packets[2] & 7) >> 1;
         packets.insert(3, (block.byte_len as u8 & 1) << 7);
-        let rgn = [0xff, 0x5e, 0, 5, 0, 0, 1];
         let shifted = step_codestream(8, 2, &derived, &rgn, &packets);
         let result = decode_general_part1(&shifted, None, None).unwrap();
         assert_eq!(result.components[0].samples, expected);
@@ -9314,12 +9475,9 @@ mod tests {
         ));
     }
 
-    /// A tile's own COD applies the main header's derived step to more
-    /// levels, and each takes one off the finest exponent (equation E-5).
-    /// With one guard bit a sub-band has M_b = exponent magnitude bit-planes
-    /// (equation E-2): zero at six levels for base exponent 5 (still valid
-    /// when its code-blocks carry no coding passes), and negative a level
-    /// later, where the tile is refused.
+    /// With one guard bit and an LL exponent of five, a tile COD that
+    /// raises the number of levels to six leaves zero planes in its finest
+    /// bands. Another level makes the count negative (E-2 and E-5).
     #[test]
     fn a_tile_cod_cannot_take_a_derived_step_below_zero_bitplanes() {
         for tile_levels in [None, Some(0), Some(1), Some(4), Some(5), Some(6)] {

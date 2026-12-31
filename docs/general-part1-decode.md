@@ -231,16 +231,23 @@ The decoder uses that signed value for both the magnitude count and the
 step size (E-1 to E-4, pages 129–130). It never derives hypothetical steps
 for deeper levels that the declaration does not serve.
 
-The decoder requires at least one magnitude bit-plane in each effective
-sub-band before Maxshift. With an LL exponent of zero and two decompositions,
-the finest exponent is −1. Three guard bits then leave one plane and two
-leave none. For Part 1 decompositions the effective header check reports
-the latter as invalid input at the QCD or QCC marker, even for a reduced
-decode. This can precede an HT cleanup error that used to appear only
-when reading the packet. A packet cannot code a pass after skipping all
-available planes (B.10.5, page 92). Clamping the exponent to zero would
-add a plane and halve the step, which can also move a background
-coefficient across the Maxshift threshold (H.1, page 156).
+The effective magnitude count before Maxshift can be zero. With an LL
+exponent of zero and two decompositions, the finest exponent is −1. Three
+guard bits then leave one plane, two leave zero and one gives a negative
+count. The decoder rejects a negative count in a Part 1 decomposition at
+the effective QCD or QCC, even on a reduced decode. Clamping the exponent
+to zero would add a plane and halve the step, which can also move a
+background coefficient across the Maxshift threshold (H.1, page 156).
+
+With zero planes the band contributes only zeros. This also applies to
+an explicit step, for example an HH exponent of zero with one guard bit.
+The packet reader applies any precinct override before checking for a
+classic coding pass or an HT contribution with data in such a band. It
+rejects either as invalid input (B.10.5, page 92). HT placeholder passes
+carry no data (ISO/IEC 15444-15:2019 B.1–B.3, pages 40–41). The decoder
+checks the count before Maxshift because there are no magnitude bits to
+recover after realignment (H.1, page 156). The shifted count still has to
+fit the coefficient store.
 
 The low-level `parse_component_quantization` and profile-specific packet
 interfaces expose unsigned exponents. They return `Unsupported` for a

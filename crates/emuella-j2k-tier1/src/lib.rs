@@ -346,6 +346,7 @@ pub struct CodeBlockDecodeSpec {
     /// Code-block dimensions in coefficients.
     pub dimensions: CodeBlockDimensions,
     /// Number of magnitude bitplanes available to the code-block decoder.
+    /// Zero requires an empty block with no coding passes or missing planes.
     ///
     /// The narrow no-decomposition unsigned profile rows pass component
     /// precision plus one for the JPEG 2000 DC level-shifted coefficient range.
@@ -383,7 +384,7 @@ impl CodeBlockDecodeSpec {
             && (self.coding_passes != 0 || self.missing_most_significant_bitplanes != 0)
         {
             return Err(Tier1Error::MalformedBitstream {
-                reason: "code-block decode requires at least one available bit-plane",
+                reason: "a code-block with no available bit-planes cannot have coding passes or missing planes",
             });
         }
         Ok(())
@@ -4920,8 +4921,13 @@ mod tests {
             validate_bitplane_pass_count(spec(9, 10, 0)),
             Err(Tier1Error::MalformedBitstream { .. })
         ));
-        assert!(spec(0, 0, 0).validate().is_ok());
-        assert_eq!(validate_bitplane_pass_count(spec(0, 0, 0)).unwrap(), 0);
+        let mut coefficients = [123];
+        decode_baseline_code_block(&[], spec(0, 0, 0), &mut coefficients).unwrap();
+        assert_eq!(coefficients, [0]);
+        assert!(matches!(
+            decode_baseline_code_block(&[1], spec(0, 0, 0), &mut coefficients),
+            Err(Tier1Error::MalformedBitstream { .. })
+        ));
         assert!(matches!(
             spec(0, 0, 1).validate(),
             Err(Tier1Error::MalformedBitstream { .. })
