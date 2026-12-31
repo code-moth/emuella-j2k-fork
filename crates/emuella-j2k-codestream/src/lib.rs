@@ -16425,37 +16425,54 @@ enum ExplicitPrecinctPermission {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PacketOrganisationConfig {
     explicit_precinct_permission: ExplicitPrecinctPermission,
+    part15_signalling_only: bool,
 }
 
 #[cfg_attr(not(feature = "std"), allow(dead_code))]
 impl PacketOrganisationConfig {
     const DEFAULT: Self = Self {
         explicit_precinct_permission: ExplicitPrecinctPermission::None,
+        part15_signalling_only: false,
     };
     const GENERAL_PART1: Self = Self {
         explicit_precinct_permission: ExplicitPrecinctPermission::GeneralPart1,
+        ..Self::DEFAULT
     };
     const HT_TILE_WINDOW: Self = Self {
         explicit_precinct_permission: ExplicitPrecinctPermission::HtTileWindow,
+        ..Self::DEFAULT
     };
     const HT_HIGH_COMPONENT: Self = Self {
         explicit_precinct_permission: ExplicitPrecinctPermission::HtHighComponent,
+        ..Self::DEFAULT
     };
     const HT_REDUCED_ROI: Self = Self {
         explicit_precinct_permission: ExplicitPrecinctPermission::HtReducedRoi,
+        ..Self::DEFAULT
     };
     const HT_ROI_WINDOW: Self = Self {
         explicit_precinct_permission: ExplicitPrecinctPermission::HtRoiWindow,
+        ..Self::DEFAULT
     };
     const HT_SIX_LEVEL_REDUCED: Self = Self {
         explicit_precinct_permission: ExplicitPrecinctPermission::HtSixLevelReduced,
+        ..Self::DEFAULT
     };
     const HT_HETEROGENEOUS_REVERSIBLE_REDUCED: Self = Self {
         explicit_precinct_permission: ExplicitPrecinctPermission::HtHeterogeneousReversibleReduced,
+        ..Self::DEFAULT
     };
     const HT_SCALAR_DERIVED_REDUCED: Self = Self {
         explicit_precinct_permission: ExplicitPrecinctPermission::HtScalarDerivedReduced,
+        ..Self::DEFAULT
     };
+
+    fn for_part15_signalling(self) -> Self {
+        Self {
+            part15_signalling_only: true,
+            ..self
+        }
+    }
 }
 
 const MIN_PARALLEL_TILES: usize = 2;
@@ -19761,7 +19778,10 @@ fn walk_tile_packets(
                             // Classic passes need a plane even when their bytes
                             // arrive later. A mixed block with no bytes can
                             // still turn out to be an HT placeholder (B.3).
+                            // The bounded CAP check can still read the packet
+                            // lengths and must see any later SINGLEHT violation.
                             if zero_planes
+                                && !packet_organisation.part15_signalling_only
                                 && (codeword_len != 0 || packet_style.code_block_style & 0x40 == 0)
                             {
                                 return Err(invalid(
@@ -33578,7 +33598,7 @@ fn validate_part15_packet_signalling_within(
             None,
             None,
             None,
-            packet_organisation,
+            packet_organisation.for_part15_signalling(),
             HtCodingSetRetention::Complete,
         ) && (error.is_allocation_failure()
             || matches!(
@@ -36828,6 +36848,43 @@ mod part15_signalling_tests {
         )
         .unwrap();
         assert_eq!(contributions[0].ht_coding_set_count(), 2);
+    }
+
+    #[test]
+    fn zero_planes_do_not_mask_singleht_contradictions() {
+        for (mut bytes, multiple_sets) in [(ht_fixture(), false), (multiple_ht_set_fixture(), true)]
+        {
+            let qcd = find_marker(&bytes, 0, Marker::Qcd).unwrap();
+            bytes[qcd + 4..qcd + 6].copy_from_slice(&[1 << 5, 0]);
+            let parsed = parse(&bytes).unwrap();
+            let result = validate_part15_packet_signalling(&bytes, &parsed);
+            if multiple_sets {
+                let cap = find_marker(&bytes, 0, Marker::Cap).unwrap();
+                assert!(matches!(
+                    result,
+                    Err(CodestreamError::InvalidMarker {
+                        marker: Some(Marker::Cap),
+                        offset: Some(offset),
+                        message,
+                    }) if offset == cap && message.contains("SINGLEHT")
+                ));
+            } else {
+                result.unwrap();
+            }
+            assert!(matches!(
+                parse_default_precinct_lrcp_packets(
+                    &bytes,
+                    &parsed,
+                    tile_rects(&parsed).unwrap()[0],
+                    tile_payload(&bytes, &parsed.tiles[0]).unwrap(),
+                ),
+                Err(CodestreamError::InvalidMarker {
+                    marker: Some(Marker::Sod),
+                    message: "a code-block contribution needs a magnitude bit-plane before Maxshift",
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]

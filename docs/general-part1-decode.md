@@ -512,9 +512,12 @@ naming `plane.sample_format` when a selected component differs.
   contributions that its packets hold.
 - The bounded SINGLEHT check in `inspect` and decode walks packets to
   reject contradictions of Ccap^15. It skips MIXED declarations and
-  codestreams that allow multiple HT sets. That walk sets
-  up at most 192 MiB of packet state, and 64 bytes more for each byte of the
-  codestream, over all tiles, and over all codestreams of a JPH file together.
+  codestreams that allow multiple HT sets. When a band with no magnitude
+  planes carries data, the check still follows the packet lengths to detect
+  later SINGLEHT contradictions. Packet parsing for decode rejects the
+  data. The check sets up at most 192 MiB of packet state, and 64 bytes
+  more for each byte of the codestream, over all tiles and over all
+  codestreams of a JPH file together.
   It ends before the tile that would exceed this, which takes headers that
   declare far more code-blocks than the codestream has bytes. The decode of a
   tile checks that tile's own packets for the same contradiction, and is the
