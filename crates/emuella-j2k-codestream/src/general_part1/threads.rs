@@ -583,24 +583,62 @@ where
             rest = tail;
         }
     }
+    // Process a strip of contiguous columns at a time so each row touch uses a
+    // full cache line instead of striding down one element per row. Padding
+    // power-of-two column lengths keeps the strip lanes in distinct cache sets.
+    const VERTICAL_STRIP_WIDTH: usize = 16;
+    let col_stride = if height.is_multiple_of(8) {
+        height + 1
+    } else {
+        height
+    };
+    let strip_cap = if height <= 16_384 {
+        VERTICAL_STRIP_WIDTH
+    } else if height <= 65_536 {
+        4
+    } else {
+        1
+    };
     let columns = threads_of.run(
         helpers,
         groups.into_iter(),
         || (Vec::new(), Vec::new()),
-        |(column, work), _, mut group| {
-            resize_transform_scratch(column, height)?;
+        |(strip, work), _, mut group| {
+            let group_width = group.first().map_or(0, |part| part.len());
+            if group_width == 0 {
+                return Ok(());
+            }
             resize_transform_scratch(work, height)?;
-            for x in 0..group.first().map_or(0, |part| part.len()) {
-                for (sample, part) in column.iter_mut().zip(&group) {
-                    *sample = part[x];
+            let mut strip_width = strip_cap.min(group_width).max(1);
+            let target_len = strip_width.checked_mul(col_stride);
+            if target_len.is_none_or(|len| resize_transform_scratch(strip, len).is_err()) {
+                strip_width = 1;
+                resize_transform_scratch(strip, height)?;
+            }
+            let pitch = if strip_width == 1 { height } else { col_stride };
+            let mut x_base = 0;
+            while x_base < group_width {
+                let n = strip_width.min(group_width - x_base);
+                for (y, part) in group.iter().enumerate() {
+                    let src = &part[x_base..x_base + n];
+                    for (lane, &value) in src.iter().enumerate() {
+                        strip[lane * pitch + y] = value;
+                    }
                 }
-                line(column, vertical.0, vertical.1, work)?;
-                if finite.is_some_and(|finite| !column.iter().all(finite)) {
-                    return Err(non_finite);
+                for lane in 0..n {
+                    let column = &mut strip[lane * pitch..lane * pitch + height];
+                    line(column, vertical.0, vertical.1, work)?;
+                    if finite.is_some_and(|finite| !column.iter().all(finite)) {
+                        return Err(non_finite);
+                    }
                 }
-                for (sample, part) in column.iter().zip(&mut group) {
-                    part[x] = *sample;
+                for (y, part) in group.iter_mut().enumerate() {
+                    let dst = &mut part[x_base..x_base + n];
+                    for (lane, slot) in dst.iter_mut().enumerate() {
+                        *slot = strip[lane * pitch + y];
+                    }
                 }
+                x_base += n;
             }
             Ok(())
         },
