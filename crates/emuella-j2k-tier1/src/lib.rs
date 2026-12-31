@@ -379,7 +379,9 @@ impl CodeBlockDecodeSpec {
                 reason: "more than 255 coding passes are outside the baseline block slice",
             });
         }
-        if self.available_bitplanes == 0 {
+        if self.available_bitplanes == 0
+            && (self.coding_passes != 0 || self.missing_most_significant_bitplanes != 0)
+        {
             return Err(Tier1Error::MalformedBitstream {
                 reason: "code-block decode requires at least one available bit-plane",
             });
@@ -4916,6 +4918,16 @@ mod tests {
         assert_eq!(validate_bitplane_pass_count(spec(9, 9, 0)).unwrap(), 0);
         assert!(matches!(
             validate_bitplane_pass_count(spec(9, 10, 0)),
+            Err(Tier1Error::MalformedBitstream { .. })
+        ));
+        assert!(spec(0, 0, 0).validate().is_ok());
+        assert_eq!(validate_bitplane_pass_count(spec(0, 0, 0)).unwrap(), 0);
+        assert!(matches!(
+            spec(0, 0, 1).validate(),
+            Err(Tier1Error::MalformedBitstream { .. })
+        ));
+        assert!(matches!(
+            spec(0, 1, 0).validate(),
             Err(Tier1Error::MalformedBitstream { .. })
         ));
     }

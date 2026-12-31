@@ -9185,30 +9185,32 @@ mod tests {
                 );
             }
         };
-        // At two levels the finest exponent is -1. At six it is -5,
-        // the lowest that leaves one magnitude bit-plane with seven guards.
+        // At two levels the finest exponent is -1. At seven it is -6,
+        // the lowest that leaves a non-negative magnitude bit-plane count
+        // (M_b = 0) with seven guards.
         for (levels, guards, admitted) in [
-            (0, 1, false),
+            (0, 0, false),
+            (0, 1, true),
             (0, 2, true),
             (1, 2, true),
-            (2, 3, true),
-            (2, 2, false),
-            (6, 7, true),
-            (7, 7, false),
+            (2, 2, true),
+            (2, 1, false),
+            (7, 7, true),
+            (8, 7, false),
             (32, 7, false),
         ] {
             check(levels, &qcd(guards), &[], usize::from(levels), admitted);
         }
-        check(2, &qcd(2), &irreversible_cod(1), 1, true);
-        check(1, &qcd(2), &irreversible_cod(2), 2, false);
-        check(1, &qcd(3), &irreversible_cod(2), 2, true);
+        check(2, &qcd(1), &irreversible_cod(1), 1, true);
+        check(1, &qcd(1), &irreversible_cod(2), 2, false);
+        check(1, &qcd(2), &irreversible_cod(2), 2, true);
         let coc = |levels| [0xff, 0x53, 0, 9, 0, 0, levels, 4, 4, 0, 0];
-        check(1, &[coc(2).as_slice(), &qcd(2)].concat(), &[], 2, false);
-        check(2, &qcd(2), &coc(1), 1, true);
-        let main = [qcd(2).as_slice(), &qcc(3)].concat();
+        check(1, &[coc(2).as_slice(), &qcd(1)].concat(), &[], 2, false);
+        check(2, &qcd(1), &coc(1), 1, true);
+        let main = [qcd(1).as_slice(), &qcc(2)].concat();
         check(2, &main, &[], 2, true);
         // Even the LL step of a fully overridden default is unused.
-        check(2, &[qcd(0).as_slice(), &qcc(3)].concat(), &[], 2, true);
+        check(2, &[qcd(0).as_slice(), &qcc(2)].concat(), &[], 2, true);
         let non_negative = [0xff, 0x5d, 0, 6, 0, 0x41, 8, 0];
         let overridden = step_codestream(
             1,
@@ -9221,9 +9223,9 @@ mod tests {
         let components = parse_component_quantization(&overridden, &parsed, 7).unwrap();
         assert_eq!(components[0].steps[6].exponent, 0);
 
-        check(2, &main, &qcd(2), 2, false);
-        check(2, &main, &qcc(2), 2, false);
-        check(2, &main, &[qcd(2).as_slice(), &qcc(3)].concat(), 2, true);
+        check(2, &main, &qcd(1), 2, false);
+        check(2, &main, &qcc(1), 2, false);
+        check(2, &main, &[qcd(1).as_slice(), &qcc(2)].concat(), 2, true);
     }
 
     #[test]
@@ -9313,18 +9315,19 @@ mod tests {
     }
 
     /// A tile's own COD applies the main header's derived step to more
-    /// levels, and each takes one off the finest exponent (equation E-5, PDF
-    /// page 130). With one guard bit a sub-band has as many bit-planes as its
-    /// exponent (equation E-2, PDF page 129): one at five levels plus the
-    /// base's, and none a level later, where the tile is refused.
+    /// levels, and each takes one off the finest exponent (equation E-5).
+    /// With one guard bit a sub-band has M_b = exponent magnitude bit-planes
+    /// (equation E-2): zero at six levels for base exponent 5 (still valid
+    /// when its code-blocks carry no coding passes), and negative a level
+    /// later, where the tile is refused.
     #[test]
-    fn a_tile_cod_cannot_take_a_derived_step_below_one_bitplane() {
-        for tile_levels in [None, Some(0), Some(1), Some(4), Some(5)] {
+    fn a_tile_cod_cannot_take_a_derived_step_below_zero_bitplanes() {
+        for tile_levels in [None, Some(0), Some(1), Some(4), Some(5), Some(6)] {
             let decoded =
                 decode_general_part1(&derived_step_codestream(tile_levels), None, None).unwrap();
             assert_eq!(decoded.components[0].samples, [128], "{tile_levels:?}");
         }
-        for tile_levels in [6, 7, 32] {
+        for tile_levels in [7, 8, 32] {
             let refused =
                 decode_general_part1(&derived_step_codestream(Some(tile_levels)), None, None);
             assert!(

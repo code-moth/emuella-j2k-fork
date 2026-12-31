@@ -226,14 +226,15 @@ impl ResolvedStep {
     const NO_MAGNITUDE_PLANES: &'static str =
         "quantization exponent and guard bits produce no decodable magnitude bitplanes";
 
-    fn positive_magnitude_planes(self, guards: u8) -> Option<u8> {
-        u8::try_from(self.exponent + i16::from(guards) - 1)
-            .ok()
-            .filter(|value| *value != 0)
+    fn checked_magnitude_planes(self, guards: u8) -> Option<u8> {
+        // ISO/IEC 15444-1 Eq. E-2 gives M_b = G + exponent - 1. Zero is valid
+        // and admits only empty code-blocks in that sub-band; negative values
+        // and u8 overflow are invalid.
+        u8::try_from(self.exponent + i16::from(guards) - 1).ok()
     }
 
     fn magnitude_planes(self, guards: u8) -> Result<u8> {
-        self.positive_magnitude_planes(guards)
+        self.checked_magnitude_planes(guards)
             .ok_or_else(|| invalid(None, Some(Marker::Qcd), Self::NO_MAGNITUDE_PLANES))
     }
 }
@@ -356,8 +357,18 @@ mod reversible_quantization_tests {
     }
 
     #[test]
-    fn rejects_reversible_qcd_without_a_magnitude_plane() {
-        for (guard_bits, exponent) in [(0, 0), (0, 1), (1, 0)] {
+    fn accepts_zero_and_rejects_negative_reversible_magnitude_planes() {
+        for (guard_bits, exponent) in [(0, 1), (1, 0)] {
+            let quantization = reversible_quantization(guard_bits, &[exponent]);
+            assert_eq!(
+                quantization
+                    .available_bitplanes(0, EntropyCoder::ClassicTier1)
+                    .unwrap(),
+                0
+            );
+        }
+
+        for (guard_bits, exponent) in [(0, 0), (u8::MAX, 31)] {
             let quantization = reversible_quantization(guard_bits, &[exponent]);
             assert!(matches!(
                 quantization.available_bitplanes(0, EntropyCoder::ClassicTier1),
@@ -367,15 +378,132 @@ mod reversible_quantization_tests {
                 })
             ));
         }
+    }
 
-        let quantization = reversible_quantization(u8::MAX, &[31]);
-        assert!(matches!(
-            quantization.available_bitplanes(0, EntropyCoder::ClassicTier1),
-            Err(CodestreamError::InvalidMarker {
-                marker: Some(Marker::Qcd),
-                ..
-            })
-        ));
+    #[test]
+    fn scalar_expounded_zero_magnitude_bitplanes_decodes_empty_and_refuses_coded_blocks() {
+        // A uniform 8x8 image has zero detail coefficients after one 9/7 level,
+        // so its HL/LH/HH code-blocks carry no coding passes.
+        let flat = [128_u8; 64];
+        let mut ht_flat = encode_htj2k_grayscale_u8_one_decomp(GrayscaleU8Encode {
+            width: 8,
+            height: 8,
+            samples: &flat,
+            stride_bytes: 8,
+        })
+        .unwrap();
+        // Rewrite the reversible QCD to scalar-expounded with 1 guard bit and
+        // an HH exponent of 0 (M_b = 1 + 0 - 1 = 0), and switch COD to 9/7.
+        let rewrite_to_zero_hh_plane = |codestream: &mut Vec<u8>| {
+            if let Some(cap) = find_marker(codestream, 0, Marker::Cap) {
+                // Set Ccap^15 bit 5 (HTIRV) so the HT CAP marker admits 9/7.
+                codestream[cap + 9] |= 0x20;
+            }
+            let cod = find_marker(codestream, 0, Marker::Cod).unwrap();
+            codestream[cod + 13] = 0; // irreversible 9/7 transform
+            let qcd = find_marker(codestream, 0, Marker::Qcd).unwrap();
+            let old_len = usize::from(u16::from_be_bytes([
+                codestream[qcd + 2],
+                codestream[qcd + 3],
+            ]));
+            // Sqcd: 1 guard bit (0x20) | ScalarExpounded (0x02) = 0x22.
+            // Four 16-bit (exponent << 11 | mantissa) steps: LL/HL/LH have
+            // exponent 9 (M_b = 9), HH has exponent 0, mantissa 403 (M_b = 0).
+            let mut replacement = Vec::with_capacity(13);
+            replacement.extend_from_slice(&[0xff, 0x5c]);
+            replacement.extend_from_slice(&11_u16.to_be_bytes());
+            replacement.push((1 << 5) | 2);
+            for (exp, mant) in [(9_u16, 0_u16), (9, 0), (9, 0), (0, 403)] {
+                replacement.extend_from_slice(&((exp << 11) | mant).to_be_bytes());
+            }
+            let diff = replacement.len() as isize - (old_len + 2) as isize;
+            codestream.splice(qcd..qcd + old_len + 2, replacement);
+            let _ = diff;
+        };
+
+        rewrite_to_zero_hh_plane(&mut ht_flat);
+        let parsed = parse(&ht_flat).unwrap();
+        let quantization = parse_component_quantization(&ht_flat, &parsed, 4).unwrap();
+        assert_eq!(quantization[0].guard_bits, 1);
+        assert_eq!(quantization[0].steps[3].exponent, 0);
+        assert_eq!(
+            quantization[0]
+                .available_bitplanes(3, EntropyCoder::HtBlockCoding)
+                .unwrap(),
+            0
+        );
+        let decoded = decode_general_part1(&ht_flat, None, None).unwrap();
+        assert_eq!(decoded.width, 8);
+        assert_eq!(decoded.height, 8);
+        assert_eq!(decoded.components[0].samples.len(), 64);
+
+        // If the HH sub-band with M_b = 0 actually carries a coded HT block
+        // (checkerboard excites HH), decoding must still fail closed.
+        let mut checkerboard = [0_u8; 64];
+        for y in 0..8 {
+            for x in 0..8 {
+                checkerboard[y * 8 + x] = if (x + y) % 2 == 0 { 240 } else { 16 };
+            }
+        }
+        let mut ht_coded_hh = encode_htj2k_grayscale_u8_one_decomp(GrayscaleU8Encode {
+            width: 8,
+            height: 8,
+            samples: &checkerboard,
+            stride_bytes: 8,
+        })
+        .unwrap();
+        rewrite_to_zero_hh_plane(&mut ht_coded_hh);
+        assert!(decode_general_part1(&ht_coded_hh, None, None).is_err());
+
+        // Classic Part 1 irreversible codestream with M_b = 0 in HH also
+        // decodes when HH is empty and refuses when HH is coded.
+        let classic_options = general_encode::GeneralEncodeOptions {
+            decomposition_levels: 1,
+            ..general_encode::GeneralEncodeOptions::default()
+        };
+        let flat_component = general_encode::GeneralEncodeComponent::new(8, false, &flat, 8);
+        let mut classic_flat = general_encode::encode(
+            &general_encode::GeneralEncodeImage::new(8, 8, &[flat_component]),
+            &classic_options,
+        )
+        .unwrap();
+        rewrite_to_zero_hh_plane(&mut classic_flat);
+        let decoded = decode_general_part1(&classic_flat, None, None).unwrap();
+        assert_eq!(decoded.components[0].samples.len(), 64);
+
+        let checker_component =
+            general_encode::GeneralEncodeComponent::new(8, false, &checkerboard, 8);
+        let mut classic_coded_hh = general_encode::encode(
+            &general_encode::GeneralEncodeImage::new(8, 8, &[checker_component]),
+            &classic_options,
+        )
+        .unwrap();
+        rewrite_to_zero_hh_plane(&mut classic_coded_hh);
+        assert!(decode_general_part1(&classic_coded_hh, None, None).is_err());
+    }
+
+    #[test]
+    fn scalar_derived_subband_count_admits_zero_plane_finest_level() {
+        let make = |guard_bits: u8, exponent: u8| QuantizationDeclaration {
+            marker: Marker::Qcd,
+            marker_offset: 0,
+            quantization: ComponentQuantization {
+                style: transform::QuantizationStyle::ScalarDerived,
+                guard_bits,
+                steps: alloc::vec![
+                    transform::IrreversibleQuantizationStep::new(exponent, 0).unwrap()
+                ],
+            },
+            serves_tiles: false,
+        };
+        // G=0, exp=0 -> M_0 = -1 (invalid even for LL).
+        assert_eq!(make(0, 0).subband_count(), 0);
+        // G=1, exp=0 -> M_0 = 0 (valid for LL and level 1, invalid at level 2).
+        assert_eq!(make(1, 0).subband_count(), 4);
+        // G=3, exp=0 -> M_0 = 2 (valid through level 3 = 10 subbands, rejects 6 levels).
+        assert_eq!(make(3, 0).subband_count(), 10);
+        // G=3, exp=3 -> M_0 = 5 (valid through level 6 = 19 subbands, finest band M_b = 0).
+        assert_eq!(make(3, 3).subband_count(), 19);
     }
 
     #[test]
@@ -839,16 +967,17 @@ impl QuantizationDeclaration {
             return self.quantization.steps.len();
         }
         // LL and the first detail level have the same magnitude count. Each
-        // finer level loses one plane (E-2 and E-5), so the LL count is also
-        // the number of usable detail levels. Compare this limit only with
-        // effective tile-component styles, after all overrides are known.
+        // finer level loses one plane (E-2 and E-5), so M_0 + 1 is the number
+        // of detail levels whose plane count stays non-negative. Compare this
+        // limit only with effective tile-component styles, after all overrides
+        // are known.
         self.quantization
             .steps
             .first()
             .and_then(|&base| {
-                ResolvedStep::from(base).positive_magnitude_planes(self.quantization.guard_bits)
+                ResolvedStep::from(base).checked_magnitude_planes(self.quantization.guard_bits)
             })
-            .map_or(0, |levels| 1 + 3 * usize::from(levels.min(32)))
+            .map_or(0, |m0| 1 + 3 * (usize::from(m0) + 1).min(32))
     }
 }
 
